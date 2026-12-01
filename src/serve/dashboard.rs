@@ -534,7 +534,8 @@ pub enum Route {
     /// A GET or HEAD of `/`, of a file of the app, or a browser navigating
     /// to one of the app's own routes ([`route`]).
     Page,
-    /// Anything under `/v1/lily/`.
+    /// Anything under `/v1/lily/` but `POST /v1/lily/unload`, which the
+    /// server answers before asking [`route`].
     Api,
 }
 

@@ -594,6 +594,36 @@ fn a_full_job_queue_still_takes_the_unload_nudge_and_draining_releases_it() {
     assert!(queue.unload_wanted(), "its caller waits for the engine's answer");
 }
 
+#[test]
+fn a_requested_unload_waits_for_queued_jobs_and_leaves_a_stop_to_the_stop() {
+    let queue = EngineQueue::new(2);
+    assert!(!unload_due(&queue, false), "nobody asked");
+    let (reply, _reply_rx) = mpsc::channel();
+    queue.request_unload(reply);
+    assert!(unload_due(&queue, false));
+    assert!(!unload_due(&queue, true), "the stop unloads and answers itself");
+    assert!(queue.admit());
+    assert!(!unload_due(&queue, false), "a queued job is served first");
+    queue.left();
+    assert!(unload_due(&queue, false));
+}
+
+#[test]
+fn the_unload_route_answers_each_outcome() {
+    let done = unload_answer(Ok(UnloadOutcome::Unloaded { secs: 2.5 })).expect("200");
+    assert_eq!(done, json!({"unloaded": true, "state": "idle", "seconds": 2.5}));
+    let already = unload_answer(Ok(UnloadOutcome::AlreadyUnloaded)).expect("200");
+    assert_eq!(already, json!({"unloaded": false, "state": "idle"}));
+    let status = |outcome| unload_answer(outcome).map_err(|(status, _)| status);
+    assert_eq!(status(Ok(UnloadOutcome::Stopping)), Err(503));
+    assert_eq!(
+        status(Err(RecvTimeoutError::Disconnected)),
+        Err(503),
+        "the engine is gone"
+    );
+    assert_eq!(status(Err(RecvTimeoutError::Timeout)), Err(504));
+}
+
 fn unload_request(method: &str, headers: &[(&str, &str)], body: &str) -> http::Request {
     http::Request {
         method: method.into(),

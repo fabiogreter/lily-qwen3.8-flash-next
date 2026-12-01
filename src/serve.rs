@@ -14,8 +14,9 @@
 //! engine (weights, scratch, caches, Metal context, the n-gram mapping) once
 //! no request has run for that long, or at once (after the requests running
 //! or queued) when `POST /v1/lily/unload` asks, and loads it again for the
-//! next request, which waits instead of failing. SIGTERM/SIGINT stop the listener, give the
-//! running request a bounded grace, spill the sessions and exit 0.
+//! next request, which waits instead of failing. SIGTERM/SIGINT stop the
+//! listener, give the running request a bounded grace, spill the sessions
+//! and exit 0.
 //!
 //! A GPU fault (a Metal 4 command-queue error such as a timeout, reported
 //! through the commit feedback) makes the context permanently unusable, so
@@ -2146,7 +2147,21 @@ fn engine_loop<M: LanguageModel>(
                         "GPU fault: {fault}; dropping the engine and loading it again \
                          (recovery {attempt} of {MAX_RECOVERIES} within {window})"
                     );
+                    let unloading = Instant::now();
                     next_id = faulted.unload("GPU fault");
+                    // The model is down already: an unload asked for and due
+                    // now is done, and a reload only to unload again would
+                    // cost a full load (or exit the process if it failed).
+                    if unload_due(queue, shutdown.requested()) {
+                        eprintln!(
+                            "not reloading after the GPU fault: an unload was requested"
+                        );
+                        lifecycle.set(State::Idle);
+                        queue.answer_unload(UnloadOutcome::Unloaded {
+                            secs: unloading.elapsed().as_secs_f64(),
+                        });
+                        continue;
+                    }
                     let started = Instant::now();
                     match Engine::<M>::load(model_dir, options, &shared, next_id) {
                         Ok(loaded) => {
@@ -2205,7 +2220,7 @@ fn engine_loop<M: LanguageModel>(
         // serve: the requests already running or queued (also those queued
         // after the ask) finish first, as they would before an idle unload.
         // It is the idle unload come early; the next request reloads.
-        if queue.unload_wanted() && !queue.has_waiting() && !shutdown.requested() {
+        if unload_due(queue, shutdown.requested()) {
             let outcome = match engine.take() {
                 Some(loaded) => {
                     let started = Instant::now();
@@ -2227,6 +2242,13 @@ fn engine_loop<M: LanguageModel>(
         loaded.unload("stopping");
     }
     queue.answer_unload(UnloadOutcome::Stopping);
+}
+
+/// Whether the engine carries out a requested unload now: a caller waits
+/// for one, no job does (it is served first), and the server is not
+/// stopping (the stop unloads anyway and answers the callers itself).
+fn unload_due(queue: &EngineQueue, stopping: bool) -> bool {
+    queue.unload_wanted() && !queue.has_waiting() && !stopping
 }
 
 /// Has the engine compute its wait's deadline again ([`Cmd::Settings`]),
@@ -2896,31 +2918,37 @@ fn unload_route(
         queue.answer_unload(UnloadOutcome::Stopping);
     }
     eprintln!("{what}: unload requested");
-    match rx.recv_timeout(UNLOAD_WAIT) {
-        Ok(UnloadOutcome::Unloaded { secs }) => send_json(
-            stream,
-            200,
-            &json!({"unloaded": true, "state": State::Idle.as_str(), "seconds": secs}),
-        ),
-        Ok(UnloadOutcome::AlreadyUnloaded) => send_json(
-            stream,
-            200,
-            &json!({"unloaded": false, "state": State::Idle.as_str()}),
-        ),
-        Ok(UnloadOutcome::Stopping) | Err(RecvTimeoutError::Disconnected) => {
-            refuse(stream, &what, 503, "server_error", "the server is shutting down")
+    match unload_answer(rx.recv_timeout(UNLOAD_WAIT)) {
+        Ok(body) => send_json(stream, 200, &body),
+        Err((status, message)) => {
+            refuse(stream, &what, status, "server_error", message)
         }
-        Err(RecvTimeoutError::Timeout) => refuse(
-            stream,
-            &what,
+    }
+}
+
+/// The unload route's answer to what the engine said (or did not say in
+/// time): the 200 body, or the error status and its message.
+fn unload_answer(
+    outcome: Result<UnloadOutcome, RecvTimeoutError>,
+) -> std::result::Result<Value, (u16, String)> {
+    match outcome {
+        Ok(UnloadOutcome::Unloaded { secs }) => Ok(
+            json!({"unloaded": true, "state": State::Idle.as_str(), "seconds": secs}),
+        ),
+        Ok(UnloadOutcome::AlreadyUnloaded) => {
+            Ok(json!({"unloaded": false, "state": State::Idle.as_str()}))
+        }
+        Ok(UnloadOutcome::Stopping) | Err(RecvTimeoutError::Disconnected) => {
+            Err((503, "the server is shutting down".to_owned()))
+        }
+        Err(RecvTimeoutError::Timeout) => Err((
             504,
-            "server_error",
             format!(
                 "the unload is still pending after {}s: it follows the requests running or queued \
-                 ahead of it; /health says \"idle\" once it is done",
+                 ahead of it (or the model's first load); /health says \"idle\" once it is done",
                 UNLOAD_WAIT.as_secs()
             ),
-        ),
+        )),
     }
 }
 
