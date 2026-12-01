@@ -24,6 +24,20 @@ other OpenAI-compatible servers:
 - **Every response carries a `timings` object** with prefill and decode
   rates, cached tokens and draft acceptance. `GET /v1/timings` keeps the
   last 32; `tools/opencode-plugin-timings/` shows them in opencode.
+- **`POST /v1/lily/unload`** unloads the model now instead of after
+  `--idle-unload`, exactly as the idle unload does: resident sessions go to
+  the disk tier, the weights and GPU memory are released, and the next
+  request reloads. Requests running or queued finish first (a request that
+  arrives meanwhile also goes ahead). It answers once the model is unloaded,
+  `200 {"unloaded": true, "state": "idle", "seconds": <how long it took>}`, or
+  `{"unloaded": false, ...}` when it already was; `504` after 120 s of
+  requests ahead of it (the unload still follows them), `503` while
+  stopping. It takes the dashboard's guards below (this machine only, lily's
+  own `Host`, `Content-Type: application/json`, a foreign `Origin` refused)
+  and no parameters (no body or `{}`):
+  `curl -X POST -H 'Content-Type: application/json' http://127.0.0.1:8000/v1/lily/unload`.
+  The process keeps the instance lock, so `lily-bench` still needs the
+  server stopped.
 
 ## The dashboard
 

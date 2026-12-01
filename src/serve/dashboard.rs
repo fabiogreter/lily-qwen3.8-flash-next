@@ -1,5 +1,7 @@
 //! The dashboard (docs/dashboard.md): the Vue app built into
 //! `dashboard/dist/` at `/`, and the read-only `/v1/lily/*` routes it polls.
+//! `POST /v1/lily/unload` is not one of them: it shares the prefix and the
+//! guards below, but it is the server's own route and does reach the engine.
 //!
 //! **The dashboard never wakes the engine** (§ 2.2). No route here sends the
 //! engine a command, claims an arrival, touches the GPU, takes the activity

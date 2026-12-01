@@ -12,8 +12,9 @@
 //! The engine thread also owns the model's lifetime: with `--idle-unload`
 //! it spills the resident sessions to the disk tier and drops the whole
 //! engine (weights, scratch, caches, Metal context, the n-gram mapping) once
-//! no request has run for that long, and loads it again for the next request,
-//! which waits instead of failing. SIGTERM/SIGINT stop the listener, give the
+//! no request has run for that long, or at once (after the requests running
+//! or queued) when `POST /v1/lily/unload` asks, and loads it again for the
+//! next request, which waits instead of failing. SIGTERM/SIGINT stop the listener, give the
 //! running request a bounded grace, spill the sessions and exit 0.
 //!
 //! A GPU fault (a Metal 4 command-queue error such as a timeout, reported
@@ -751,17 +752,45 @@ enum Cmd {
     /// engine computes its wait's deadline again. Carries nothing and
     /// touches neither the GPU nor the timers. At most one is in the channel.
     Settings,
+    /// `POST /v1/lily/unload` registered a caller ([`EngineQueue::request_unload`]):
+    /// the engine unloads at its next idle point, once no job is waiting.
+    /// Carries nothing; the callers wait on [`EngineQueue`]'s list. At most
+    /// one is in the channel.
+    Unload,
 }
+
+/// The engine's answer to the callers of `POST /v1/lily/unload`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum UnloadOutcome {
+    /// The engine was loaded and is unloaded now, after `secs`.
+    Unloaded { secs: f64 },
+    /// The engine was already unloaded; nothing changed.
+    AlreadyUnloaded,
+    /// The server is stopping (it unloads anyway, as part of the stop).
+    Stopping,
+}
+
+/// How long `POST /v1/lily/unload` waits for the engine's answer: the
+/// unload waits for the requests ahead of it to finish, which an agent's
+/// long turn can make longer than this; the answer is then 504 and the
+/// unload still happens once they are done.
+const UNLOAD_WAIT: Duration = Duration::from_secs(120);
 
 /// The bookkeeping next to the engine's channel. `--queue` limits the jobs
 /// waiting in it, which the channel's capacity no longer does because it
 /// also carries control messages: its capacity is the limit plus one
-/// arrival, one stop wake and one settings nudge, and this counts the jobs.
+/// arrival, one stop wake, one settings nudge and one unload nudge, and
+/// this counts the jobs.
 struct EngineQueue {
     limit: usize,
     waiting: AtomicUsize,
     arrival_pending: AtomicBool,
     settings_pending: AtomicBool,
+    unload_pending: AtomicBool,
+    /// The callers of `POST /v1/lily/unload` waiting for the engine's
+    /// answer. Several callers share one unload; a list that is not empty
+    /// is what makes the engine unload at its next idle point.
+    unload_waiters: std::sync::Mutex<Vec<Sender<UnloadOutcome>>>,
 }
 
 impl EngineQueue {
@@ -771,14 +800,50 @@ impl EngineQueue {
             waiting: AtomicUsize::new(0),
             arrival_pending: AtomicBool::new(false),
             settings_pending: AtomicBool::new(false),
+            unload_pending: AtomicBool::new(false),
+            unload_waiters: std::sync::Mutex::default(),
         }
     }
 
-    /// The channel's capacity: every job the limit admits plus the three
-    /// control messages (an arrival, a stop wake, a settings nudge), so
-    /// none can be refused for lack of room.
+    /// The channel's capacity: every job the limit admits plus the four
+    /// control messages (an arrival, a stop wake, a settings nudge, an
+    /// unload nudge), so none can be refused for lack of room.
     fn capacity(&self) -> usize {
-        self.limit + 3
+        self.limit + 4
+    }
+
+    fn unload_waiters(&self) -> std::sync::MutexGuard<'_, Vec<Sender<UnloadOutcome>>> {
+        self.unload_waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Registers a caller of the unload route, answered on `reply`. Returns
+    /// whether the caller should send a [`Cmd::Unload`]: true unless one is
+    /// already in the channel, which the engine has not taken yet and will
+    /// find this caller registered when it does.
+    fn request_unload(&self, reply: Sender<UnloadOutcome>) -> bool {
+        self.unload_waiters().push(reply);
+        !self.unload_pending.swap(true, Ordering::AcqRel)
+    }
+
+    /// The engine took the unload nudge (or sending it failed).
+    fn unload_taken(&self) {
+        self.unload_pending.store(false, Ordering::Release);
+    }
+
+    /// Whether a caller waits for an unload.
+    fn unload_wanted(&self) -> bool {
+        !self.unload_waiters().is_empty()
+    }
+
+    /// Answers every caller waiting for an unload with `outcome`; returns
+    /// how many there were. A caller that gave up is skipped.
+    fn answer_unload(&self, outcome: UnloadOutcome) -> usize {
+        let waiters = std::mem::take(&mut *self.unload_waiters());
+        let count = waiters.len();
+        for waiter in waiters {
+            let _ = waiter.send(outcome);
+        }
+        count
     }
 
     /// Whether the caller should send a [`Cmd::Settings`]: true unless one
@@ -2107,6 +2172,8 @@ fn engine_loop<M: LanguageModel>(
             Ok(Cmd::Wake) => {}
             // The loop computes the deadline again from the new values.
             Ok(Cmd::Settings) => queue.settings_taken(),
+            // The unload itself follows below, once no job waits.
+            Ok(Cmd::Unload) => queue.unload_taken(),
             Ok(Cmd::Arrival) => {
                 queue.arrival_taken();
                 if let Some(loaded) = engine.as_ref() {
@@ -2134,6 +2201,22 @@ fn engine_loop<M: LanguageModel>(
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        // An unload asked for over HTTP, at the first point with nothing to
+        // serve: the requests already running or queued (also those queued
+        // after the ask) finish first, as they would before an idle unload.
+        // It is the idle unload come early; the next request reloads.
+        if queue.unload_wanted() && !queue.has_waiting() && !shutdown.requested() {
+            let outcome = match engine.take() {
+                Some(loaded) => {
+                    let started = Instant::now();
+                    next_id = loaded.unload("unload requested");
+                    lifecycle.set(State::Idle);
+                    UnloadOutcome::Unloaded { secs: started.elapsed().as_secs_f64() }
+                }
+                None => UnloadOutcome::AlreadyUnloaded,
+            };
+            queue.answer_unload(outcome);
+        }
     }
     lifecycle.set(State::Stopping);
     let refused = refuse_queued(&rx, queue, 503, "the server is shutting down");
@@ -2143,6 +2226,7 @@ fn engine_loop<M: LanguageModel>(
     if let Some(loaded) = engine {
         loaded.unload("stopping");
     }
+    queue.answer_unload(UnloadOutcome::Stopping);
 }
 
 /// Has the engine compute its wait's deadline again ([`Cmd::Settings`]),
@@ -2171,6 +2255,8 @@ fn refuse_queued(
             }
             Cmd::Arrival => queue.arrival_taken(),
             Cmd::Settings => queue.settings_taken(),
+            // Its callers are answered once the engine stopped.
+            Cmd::Unload => queue.unload_taken(),
             Cmd::Wake => {}
         }
     }
@@ -2518,6 +2604,12 @@ fn handle(front: &Front, mut stream: TcpStream) {
     } else {
         front.lifecycle.get()
     };
+    // Under the dashboard's prefix and guards, but the server's own route:
+    // the dashboard's never send the engine anything.
+    if path == UNLOAD_PATH {
+        unload_route(front, &request, stream, state);
+        return;
+    }
     // Before anything that could reach the engine: the dashboard's routes
     // only read what it published.
     if let Some(route) =
@@ -2722,6 +2814,113 @@ fn handle(front: &Front, mut stream: TcpStream) {
             refuse(stream, &what, 405, "invalid_request_error", "method not allowed");
         }
         _ => refuse(stream, &what, 404, "invalid_request_error", "not found"),
+    }
+}
+
+/// The route that unloads the engine now instead of after `--idle-unload`.
+const UNLOAD_PATH: &str = "/v1/lily/unload";
+
+/// Why `request` may not unload the engine, if it may not: the dashboard's
+/// guards (loopback peer, lily's own `Host`, the cross-site write guard),
+/// as unloading is an action a page elsewhere must not be able to trigger,
+/// then `POST` with no parameters. Returns the status and the message.
+fn unload_refusal(
+    request: &http::Request,
+    peer: Option<SocketAddr>,
+    port: u16,
+) -> Option<(u16, &'static str)> {
+    if !dashboard::is_loopback(peer) {
+        return Some((403, "unloading is only accepted from this machine"));
+    }
+    if !dashboard::host_allowed(request.header("Host"), port) {
+        return Some((
+            403,
+            "unloading is only accepted under lily's own loopback address",
+        ));
+    }
+    if request.method != "POST" {
+        return Some((405, "method not allowed"));
+    }
+    if let Err(why) = dashboard::write_guard(
+        request.header("Content-Type"),
+        request.header("Origin"),
+        port,
+    ) {
+        return Some((403, why));
+    }
+    // No parameters yet; an empty body or `{}`, so a field a later version
+    // adds is refused by this one rather than ignored.
+    let body = std::str::from_utf8(&request.body).unwrap_or("x").trim();
+    let empty = body.is_empty()
+        || serde_json::from_str::<serde_json::Map<String, Value>>(body)
+            .is_ok_and(|fields| fields.is_empty());
+    if !empty {
+        return Some((400, "unloading takes no parameters (send no body or {})"));
+    }
+    None
+}
+
+/// `POST /v1/lily/unload`: has the engine unload as the idle unload would
+/// (sessions spilled to the disk tier, weights and GPU memory released), at
+/// its next idle point: requests running or queued finish first. Answers
+/// once it is done, 200 `{"unloaded": true, ...}` (or `false` when it was
+/// already unloaded); 504 when the requests ahead take longer than
+/// [`UNLOAD_WAIT`] (the unload still follows them), 503 while stopping.
+fn unload_route(
+    front: &Front,
+    request: &http::Request,
+    stream: TcpStream,
+    state: State,
+) {
+    let what = format!("{} {UNLOAD_PATH}", request.method);
+    let peer = stream.peer_addr().ok();
+    let port = stream.local_addr().map_or(0, |a| a.port());
+    if let Some((status, why)) = unload_refusal(request, peer, port) {
+        let kind = if status == 405 || status == 400 {
+            "invalid_request_error"
+        } else {
+            "permission_error"
+        };
+        refuse(stream, &what, status, kind, why);
+        return;
+    }
+    if state == State::Stopping {
+        refuse(stream, &what, 503, "server_error", "the server is shutting down");
+        return;
+    }
+    let queue = &front.shared.queue;
+    let (tx, rx) = mpsc::channel();
+    if queue.request_unload(tx) && front.jobs.try_send(Cmd::Unload).is_err() {
+        // The engine thread is gone (its capacity keeps a place free).
+        queue.unload_taken();
+        queue.answer_unload(UnloadOutcome::Stopping);
+    }
+    eprintln!("{what}: unload requested");
+    match rx.recv_timeout(UNLOAD_WAIT) {
+        Ok(UnloadOutcome::Unloaded { secs }) => send_json(
+            stream,
+            200,
+            &json!({"unloaded": true, "state": State::Idle.as_str(), "seconds": secs}),
+        ),
+        Ok(UnloadOutcome::AlreadyUnloaded) => send_json(
+            stream,
+            200,
+            &json!({"unloaded": false, "state": State::Idle.as_str()}),
+        ),
+        Ok(UnloadOutcome::Stopping) | Err(RecvTimeoutError::Disconnected) => {
+            refuse(stream, &what, 503, "server_error", "the server is shutting down")
+        }
+        Err(RecvTimeoutError::Timeout) => refuse(
+            stream,
+            &what,
+            504,
+            "server_error",
+            format!(
+                "the unload is still pending after {}s: it follows the requests running or queued \
+                 ahead of it; /health says \"idle\" once it is done",
+                UNLOAD_WAIT.as_secs()
+            ),
+        ),
     }
 }
 

@@ -690,6 +690,9 @@ impl<M: LanguageModel> Engine<M> {
                 // The engine loop computes its wait from the new values
                 // once the batch is done.
                 Ok(Cmd::Settings) => queue.settings_taken(),
+                // The engine loop unloads once the batch is done and no job
+                // waits (the callers stay registered until then).
+                Ok(Cmd::Unload) => queue.unload_taken(),
                 Err(_) => return None,
             }
         }

@@ -491,7 +491,7 @@ fn warm_up_on_load_and_reload() {
 #[test]
 fn engine_queue_limits_jobs_but_not_control_messages() {
     let queue = EngineQueue::new(2);
-    assert_eq!(queue.capacity(), 5);
+    assert_eq!(queue.capacity(), 6);
     assert!(queue.admit());
     assert!(queue.admit());
     assert!(!queue.admit(), "a third job exceeds --queue 2");
@@ -540,6 +540,117 @@ fn a_settings_nudge_is_sent_once_until_the_engine_took_it() {
     queue.settings_taken();
     nudge_engine(&queue, &full);
     assert!(!queue.settings_pending.load(Ordering::Acquire));
+}
+
+#[test]
+fn unload_callers_share_one_nudge_and_are_all_answered() {
+    let queue = EngineQueue::new(1);
+    let (first, first_rx) = mpsc::channel();
+    let (second, second_rx) = mpsc::channel();
+    assert!(!queue.unload_wanted());
+    assert!(queue.request_unload(first), "the first caller sends the nudge");
+    assert!(!queue.request_unload(second), "one nudge in the channel at most");
+    assert!(queue.unload_wanted());
+    queue.unload_taken();
+    let outcome = UnloadOutcome::Unloaded { secs: 1.5 };
+    assert_eq!(queue.answer_unload(outcome), 2);
+    assert_eq!(first_rx.try_recv(), Ok(outcome));
+    assert_eq!(second_rx.try_recv(), Ok(outcome));
+    assert!(!queue.unload_wanted(), "answered callers are gone");
+    // A caller that gave up is skipped, and the next caller nudges again.
+    let (gone, gone_rx) = mpsc::channel();
+    drop(gone_rx);
+    assert!(queue.request_unload(gone));
+    assert_eq!(queue.answer_unload(UnloadOutcome::AlreadyUnloaded), 1);
+    // A caller registered while the nudge is still in the channel sends
+    // none; the engine finds it when it takes that nudge.
+    let (late, late_rx) = mpsc::channel();
+    assert!(!queue.request_unload(late));
+    queue.unload_taken();
+    queue.answer_unload(UnloadOutcome::Stopping);
+    assert_eq!(late_rx.try_recv(), Ok(UnloadOutcome::Stopping));
+}
+
+#[test]
+fn a_full_job_queue_still_takes_the_unload_nudge_and_draining_releases_it() {
+    let queue = EngineQueue::new(1);
+    let (tx, rx) = mpsc::sync_channel::<Cmd>(queue.capacity());
+    assert!(queue.admit());
+    assert!(queue.claim_arrival());
+    tx.try_send(Cmd::Arrival).expect("arrival fits");
+    tx.try_send(Cmd::Wake).expect("wake fits");
+    nudge_engine(&queue, &tx);
+    let (reply, _reply_rx) = mpsc::channel();
+    assert!(queue.request_unload(reply));
+    assert!(
+        tx.try_send(Cmd::Unload).is_ok(),
+        "the unload nudge fits beside the others"
+    );
+    assert_eq!(refuse_queued(&rx, &queue, 503, "stopping"), 0);
+    assert!(
+        !queue.unload_pending.load(Ordering::Acquire),
+        "the drained nudge was released"
+    );
+    assert!(queue.unload_wanted(), "its caller waits for the engine's answer");
+}
+
+fn unload_request(method: &str, headers: &[(&str, &str)], body: &str) -> http::Request {
+    http::Request {
+        method: method.into(),
+        http11: true,
+        path: UNLOAD_PATH.into(),
+        headers: headers.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+#[test]
+fn unloading_takes_the_dashboards_guards_and_no_parameters() {
+    let local = Some(SocketAddr::from(([127, 0, 0, 1], 50_000)));
+    let json = ("Content-Type", "application/json");
+    let host = ("Host", "127.0.0.1:8000");
+    let refusal = |method: &str, peer, headers: &[(&str, &str)], body: &str| {
+        unload_refusal(&unload_request(method, headers, body), peer, 8000)
+            .map(|(s, _)| s)
+    };
+    assert_eq!(refusal("POST", local, &[host, json], ""), None);
+    assert_eq!(refusal("POST", local, &[host, json], " {} "), None);
+    assert_eq!(
+        refusal(
+            "POST",
+            local,
+            &[("Host", "[::1]:8000"), json, ("Origin", "http://localhost:8000")],
+            ""
+        ),
+        None,
+        "lily's own page may send it"
+    );
+    let remote = Some(SocketAddr::from(([192, 168, 1, 20], 50_000)));
+    assert_eq!(
+        refusal("POST", remote, &[host, json], ""),
+        Some(403),
+        "another machine"
+    );
+    assert_eq!(refusal("POST", None, &[host, json], ""), Some(403), "an unknown peer");
+    assert_eq!(
+        refusal("POST", local, &[("Host", "rebound.example:8000"), json], ""),
+        Some(403),
+        "a DNS-rebound name"
+    );
+    assert_eq!(refusal("POST", local, &[host], ""), Some(403), "a form post");
+    assert_eq!(
+        refusal("POST", local, &[host, ("Content-Type", "text/plain")], ""),
+        Some(403)
+    );
+    assert_eq!(
+        refusal("POST", local, &[host, json, ("Origin", "https://evil.example")], ""),
+        Some(403),
+        "a cross-site page"
+    );
+    assert_eq!(refusal("GET", local, &[host, json], ""), Some(405));
+    assert_eq!(refusal("POST", local, &[host, json], r#"{"now": true}"#), Some(400));
+    assert_eq!(refusal("POST", local, &[host, json], "[]"), Some(400));
+    assert_eq!(refusal("POST", local, &[host, json], "not json"), Some(400));
 }
 
 #[test]

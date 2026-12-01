@@ -111,6 +111,7 @@ struct Cli {
     /// tier first, a preload still running stops, and the next request
     /// reloads the model while it waits (weights and warm-up; the table's
     /// preload runs in the background again). `0` keeps the model loaded.
+    /// `POST /v1/lily/unload` (from this machine) unloads it now instead.
     #[arg(long, default_value = "0")]
     idle_unload: String,
 

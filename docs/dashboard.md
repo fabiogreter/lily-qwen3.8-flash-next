@@ -34,7 +34,9 @@ Non-goals (for now):
   ...). They are shown read-only. § 7.4 keeps the door open for moving them
   from the launchd plist into the database later.
 - Actions on the engine (evict a session, unload now, drop the disk tier). Not
-  in the first version; revisit after the prototypes.
+  in the first version; revisit after the prototypes. The server has its own
+  `POST /v1/lily/unload` (docs/server.md) under the same guards; the page has
+  no button for it.
 - A log tail.
 
 ## 2. Hard rules
