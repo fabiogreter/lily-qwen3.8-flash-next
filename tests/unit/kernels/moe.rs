@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 const TEST_SOURCE: &str = concat!(
     include_str!("../../../src/kernels/metal/moe.metal"),
     "\n",
@@ -396,6 +397,7 @@ fn random_quant_stack(
     let to_bf16 =
         |v: &[f32]| -> Vec<bf16> { v.iter().map(|&x| bf16::from_f32(x)).collect() };
     let w = QuantWeights {
+        lora: None,
         codes: Tensor::from_bytes(
             ctx,
             bytemuck::cast_slice(&codes),
@@ -561,6 +563,7 @@ fn smallm_fused_rejects_m_above_register_bound() {
     let (e, n, k_in, top_k) = (4usize, 16usize, 64usize, 2usize);
     let m = MOE_SMALLM_MAX_M + 1;
     let zeros_w = || QuantWeights {
+        lora: None,
         codes: Tensor::zeros(&ctx, &[e * n, k_in / 8], DType::U32).expect("codes"),
         scales: Tensor::zeros(&ctx, &[e * n, k_in / 64], DType::BF16).expect("scales"),
         biases: Tensor::zeros(&ctx, &[e * n, k_in / 64], DType::BF16).expect("biases"),
@@ -999,6 +1002,7 @@ fn random_q4_stack(
         Tensor::from_bytes(ctx, v, shape, dtype).expect("weight upload")
     };
     QuantWeights {
+        lora: None,
         codes: upload(bytemuck::cast_slice(&codes), &[rows, words], DType::U32),
         scales: upload(bytemuck::cast_slice(&scales), &[rows, groups], DType::BF16),
         biases: upload(bytemuck::cast_slice(&biases), &[rows, groups], DType::BF16),

@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -18,6 +19,7 @@ fn gather_q4_group32_matches_dequant() {
     let scales = cpu_ref::round_bf16(&random(&mut rng, rows * groups, 0.001, 0.02));
     let biases = cpu_ref::round_bf16(&random(&mut rng, rows * groups, -0.1, 0.1));
     let table = QuantWeights {
+        lora: None,
         codes: Tensor::from_bytes(
             &ctx,
             bytemuck::cast_slice(&codes),

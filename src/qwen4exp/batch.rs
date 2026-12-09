@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 //! Batched decode across sessions: one decode step over independent rows
 //! (`LanguageModel::decode_rows`, the server's `--max-batch`).
 //!
@@ -189,6 +190,10 @@ impl Qwen4ExpModel {
     /// at rest (no pending speculative step), in range, distinct slots, and
     /// a draft head state exactly when the model has a head.
     fn check_batch_rows(&self, rows: &[BatchRow<'_, DecodeState>]) -> Result<()> {
+        ensure!(
+            self.looped.is_none() && self.abliteration.is_none(),
+            "loop/abliteration requires single-session decode"
+        );
         let m = rows.len();
         let slots = self.batch_rows();
         ensure!(

@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 const TEST_SOURCE: &str = concat!(
     include_str!("../../../src/kernels/metal/skinny.metal"),
     "\n",
@@ -213,6 +214,7 @@ fn quant_tensors(
     let to_bf16 =
         |v: &[f32]| -> Vec<bf16> { v.iter().map(|&x| bf16::from_f32(x)).collect() };
     QuantWeights {
+        lora: None,
         codes: Tensor::from_bytes(
             ctx,
             bytemuck::cast_slice(&codes),
@@ -521,6 +523,7 @@ fn quant_view_rows(q: &QuantWeights, start: usize, rows: usize) -> QuantWeights 
     let words = q.codes.shape()[1];
     let groups = q.scales.shape()[1];
     QuantWeights {
+        lora: None,
         codes: q.codes.view(start * words, &[rows, words]).expect("codes view"),
         scales: q.scales.view(start * groups, &[rows, groups]).expect("scales"),
         biases: q.biases.view(start * groups, &[rows, groups]).expect("biases"),
@@ -860,6 +863,7 @@ fn gemm_skinny_q8_matches_reference() {
         let to_bf16 =
             |v: &[f32]| -> Vec<bf16> { v.iter().map(|&x| bf16::from_f32(x)).collect() };
         let w = QuantWeights {
+            lora: None,
             codes: Tensor::from_bytes(
                 &ctx,
                 bytemuck::cast_slice(&codes),
@@ -981,6 +985,7 @@ fn random_quant_bits(
             .expect("bf16")
     };
     QuantWeights {
+        lora: None,
         codes: Tensor::from_bytes(
             ctx,
             bytemuck::cast_slice(&codes),

@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 //! The model-agnostic sparse-MoE FFN graph: quantized projection dispatch,
 //! the decode gather-GEMV path, and the GPU-resident batched prefill path
 //! (router → top-k → counting sort → grouped GEMMs → combine), plus the
@@ -70,6 +71,7 @@ pub(crate) fn project_stack_fused(
     } else {
         skinny::gemm_skinny_q8_nt(ctx, pass, a, stack_w, &c)?;
     }
+    quant::apply_lora(ctx, pass, stack_w, a, &c)?;
     Ok(Some(c))
 }
 
@@ -117,13 +119,15 @@ pub(crate) fn project_mat(
     let m = a.shape()[0];
     if skinny::dense_smallm_routes(m) {
         if w.bits == 4 {
-            return skinny::gemm_skinny_q4_nt(ctx, pass, a, w, c);
+            skinny::gemm_skinny_q4_nt(ctx, pass, a, w, c)?;
+            return quant::apply_lora(ctx, pass, w, a, c);
         }
         if w.bits == 8
             && w.group_size.is_multiple_of(8)
             && w.in_features().is_multiple_of(8)
         {
-            return skinny::gemm_skinny_q8_nt(ctx, pass, a, w, c);
+            skinny::gemm_skinny_q8_nt(ctx, pass, a, w, c)?;
+            return quant::apply_lora(ctx, pass, w, a, c);
         }
     }
     quant::gemm_quant_bf16_nt(ctx, pass, a, w, c, scratch)

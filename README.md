@@ -58,6 +58,20 @@ prefill and decode rates, cached tokens and draft acceptance;
 `tools/opencode-plugin-timings/` shows them in opencode. The API's details,
 batching and the thinking controls: [docs/server.md](docs/server.md).
 
+## Optional recurrent-depth adapter
+
+An opt-in slider v3 adapter path repeats the middle 16 blocks while sharing
+the base weights and keeping separate state for each logical visit. An
+independent switch enables inference-time directional abliteration. Both
+interventions leave the base checkpoint files unchanged.
+
+The intervened path currently requires resident experts, `--mtp-drafts 0`
+and `--max-batch 1`. With no intervention configured, the original engine
+path and its existing features remain available. Configuration, pinned
+adapter sources, numerical conventions and validation limits are documented
+in [docs/looped-adapter.md](docs/looped-adapter.md). The performance numbers
+below describe the original engine, not the adapter path.
+
 ## Performance
 
 M5 Max, 40-core GPU, 128 GB, over HTTP with real-text prompts (this

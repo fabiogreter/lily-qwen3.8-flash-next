@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 //! Checkpoint loading for Qwen3.8-Flash-Next in lily's `qwen4_exp-affine-v1`
 //! layout (`docs/qwen38-flash-next-checkpoint-format.md`). Tensor names are
 //! the Hugging Face names; every linear projection and both embedding tables
@@ -38,6 +39,7 @@ const MTP_LM_HEAD: &str = "mtp.lm_head";
 /// One hyper-connection (gated residual) block: a grouped norm over the
 /// `hc_count` streams, the low-rank read gate, and the per-stream write gate
 /// (absent on the model-level mixer).
+#[derive(Clone)]
 pub struct HcWeights {
     /// `[hc_count * h]` zero-centered norm weight.
     pub norm: Tensor,
@@ -66,12 +68,14 @@ pub struct PleWeights {
 }
 
 /// QSA indexer: fused `[q heads | key] ` projection plus the two head norms.
+#[derive(Clone)]
 pub struct IndexerWeights {
     pub qk_proj: LinearWeights,
     pub q_norm: Tensor,
     pub k_norm: Tensor,
 }
 
+#[derive(Clone)]
 pub struct AttnWeights {
     /// `[nq*2*hd + 2*nkv*hd, h]` — q(|gate) | k | v rows fused.
     pub qkv_proj: LinearWeights,
@@ -84,6 +88,7 @@ pub struct AttnWeights {
     pub indexer: IndexerWeights,
 }
 
+#[derive(Clone)]
 pub struct GdnWeights {
     /// `[conv_c + dim_v + 2*heads, h]` — qkv | z | a | b rows fused.
     pub in_proj: LinearWeights,
@@ -99,6 +104,7 @@ pub struct GdnWeights {
     pub out_proj: LinearWeights,
 }
 
+#[derive(Clone)]
 pub enum Mixer {
     Gdn(Box<GdnWeights>),
     Attn(Box<AttnWeights>),

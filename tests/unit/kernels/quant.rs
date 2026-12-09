@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 use half::bf16;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -83,6 +84,7 @@ fn random_quant(
     let to_bf16 =
         |v: &[f32]| -> Vec<bf16> { v.iter().map(|&x| bf16::from_f32(x)).collect() };
     let w = QuantWeights {
+        lora: None,
         codes: Tensor::from_bytes(
             ctx,
             bytemuck::cast_slice(&codes),
@@ -387,6 +389,7 @@ fn random_quant_q8(
     let to_bf16 =
         |v: &[f32]| -> Vec<bf16> { v.iter().map(|&x| bf16::from_f32(x)).collect() };
     let w = QuantWeights {
+        lora: None,
         codes: Tensor::from_bytes(
             ctx,
             bytemuck::cast_slice(&codes),
@@ -528,6 +531,7 @@ fn gemv_q4_bandwidth_probe() {
                 (0..n * groups).map(|_| bf16::from_f32(rng.gen_range(lo..hi))).collect()
             };
             QuantWeights {
+                lora: None,
                 codes: Tensor::from_bytes(
                     &ctx,
                     bytemuck::cast_slice(&codes),
@@ -641,6 +645,7 @@ fn random_q4_weights(
         Tensor::from_bytes(ctx, v, shape, dtype).expect("weight upload")
     };
     QuantWeights {
+        lora: None,
         codes: upload(bytemuck::cast_slice(&codes), &[rows, words], DType::U32),
         scales: upload(bytemuck::cast_slice(&scales), &[rows, groups], DType::BF16),
         biases: upload(bytemuck::cast_slice(&biases), &[rows, groups], DType::BF16),

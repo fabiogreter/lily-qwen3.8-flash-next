@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 use half::bf16;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -143,6 +144,7 @@ fn random_q8(
     let bf =
         |v: &[f32]| -> Vec<bf16> { v.iter().map(|&x| bf16::from_f32(x)).collect() };
     let w = QuantWeights {
+        lora: None,
         codes: Tensor::from_bytes(
             ctx,
             bytemuck::cast_slice(&codes),

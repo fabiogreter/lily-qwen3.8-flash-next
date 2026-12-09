@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 //! Affine Q4/Q8 kernels with BF16 activations and F32 accumulation.
 //! Q4 packs eight low-nibble-first codes per u32; `w = scale*q + bias`.
 
@@ -171,7 +172,23 @@ pub fn gemv_quant(
         ],
         &[&u32_bytes(k), &u32_bytes(w.group_size)],
         Grid::Threadgroups { groups: (n / packed_rows, 1, 1), threadgroup: (32, 1, 1) },
-    )
+    )?;
+    apply_lora(ctx, pass, w, x, y)
+}
+
+/// Adds the optional adapter after the base projection has written its result.
+/// Skinny projection routes call this too; grouped expert kernels stay frozen.
+pub(crate) fn apply_lora(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QuantWeights,
+    x: &Tensor,
+    y: &Tensor,
+) -> Result<()> {
+    match &w.lora {
+        Some(lora) => lora.encode(ctx, pass, x, y),
+        None => Ok(()),
+    }
 }
 
 /// Writes `out[N, K] = dequant(W)` in bf16.
@@ -223,7 +240,8 @@ pub fn gemm_quant_bf16_nt(
     // past the skinny kernels' row limit, where the GEMMs fill the GPU).
     pass.level_barrier(&[&staged])?;
     gemm_bf16_nt(ctx, pass, a, &staged, c)?;
-    pass.level_barrier(&[c])
+    pass.level_barrier(&[c])?;
+    apply_lora(ctx, pass, w, a, c)
 }
 
 /// Block-mapped grouped GEMM with Q4 dequantization fused into B-tile staging.

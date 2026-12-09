@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 //! The hashed n-gram embedding table: host-side hashing (the host owns the
 //! token history anyway) and two storage backends for the 32 GB table.
 //!
@@ -849,6 +850,7 @@ impl StagedRows {
         let words = self.codes.shape()[1];
         let groups = self.scales.shape()[1];
         Ok(QuantWeights {
+            lora: None,
             codes: self.codes.view(0, &[rows, words])?,
             scales: self.scales.view(0, &[rows, groups])?,
             biases: self.biases.view(0, &[rows, groups])?,

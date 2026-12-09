@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 //! The expert cache for machines whose memory cannot hold every routed
 //! expert (`docs/low-ram-experts.md`): one slab of expert slots on the GPU
 //! that every MoE layer's kernels read through a per-layer slot table, and
@@ -336,6 +337,7 @@ impl ExpertCache {
             let words = k * quant.bits / 32;
             let groups = k / quant.group_size;
             Ok(QuantWeights {
+                lora: None,
                 codes: Tensor::zeros(ctx, &[rows, words], DType::U32)?,
                 scales: Tensor::zeros(ctx, &[rows, groups], DType::BF16)?,
                 biases: Tensor::zeros(ctx, &[rows, groups], DType::BF16)?,
