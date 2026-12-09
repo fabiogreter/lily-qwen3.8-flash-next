@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 //! Compiles every shipped `.metal` source through the Metal framework
 //! compiler and instantiates a compute pipeline for every kernel function it
 //! contains. This shifts shader syntax/type errors from first-use at runtime
@@ -10,12 +11,13 @@ use anyhow::{Context as _, Result, ensure};
 use lily::metal::{MetalContext, MslVersion};
 use objc2_metal::MTLLibrary as _;
 
-const SHADERS: [(&str, &str); 13] = [
+const SHADERS: [(&str, &str); 14] = [
     ("attention.metal", include_str!("../src/kernels/metal/attention.metal")),
     ("elementwise.metal", include_str!("../src/kernels/metal/elementwise.metal")),
     ("gdn.metal", include_str!("../src/kernels/metal/gdn.metal")),
     ("gemm.metal", include_str!("../src/kernels/metal/gemm.metal")),
     ("hc.metal", include_str!("../src/kernels/metal/hc.metal")),
+    ("looped.metal", include_str!("../src/kernels/metal/looped.metal")),
     ("moe.metal", include_str!("../src/kernels/metal/moe.metal")),
     ("norm.metal", include_str!("../src/kernels/metal/norm.metal")),
     ("ple.metal", include_str!("../src/kernels/metal/ple.metal")),

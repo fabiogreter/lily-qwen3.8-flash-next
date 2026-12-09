@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 //! Runtime-compiled Metal kernels and Rust dispatch wrappers.
 
 use crate::metal::Param;
@@ -8,6 +9,7 @@ pub mod elementwise;
 pub mod gdn;
 pub mod gemm;
 pub mod hc;
+pub mod looped;
 pub mod moe;
 pub mod norm;
 pub mod ple;

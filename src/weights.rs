@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 //! The checkpoint loader the architectures share: it maps tensor names onto
 //! device tensors, reading each byte range straight into a shared-storage
 //! Metal buffer, and holds the weight structs (affine packed
@@ -24,6 +25,7 @@ use crate::tensor::{DType, Tensor};
 /// per tensor as the checkpoint stores it (the routers, gates and mixers are
 /// always 8-bit; a `--q8-dense` conversion makes the dense projections 8-bit
 /// too).
+#[derive(Clone)]
 pub struct QuantWeights {
     /// U32 `[out, in * bits / 32]`.
     pub codes: Tensor,
@@ -33,6 +35,8 @@ pub struct QuantWeights {
     pub biases: Tensor,
     pub group_size: usize,
     pub bits: usize,
+    /// Optional recurrent-depth delta; base buffers remain shared.
+    pub lora: Option<std::rc::Rc<crate::kernels::looped::Lora>>,
 }
 
 impl QuantWeights {
@@ -47,6 +51,7 @@ impl QuantWeights {
     /// A row-range view (`[rows, in]` starting at `start_row`) sharing the
     /// underlying buffers — how fused projections hand out their segments.
     pub fn view_rows(&self, start_row: usize, rows: usize) -> Result<Self> {
+        ensure!(self.lora.is_none(), "cannot slice an adapted projection");
         let words = self.codes.shape()[1];
         let groups = self.scales.shape()[1];
         Ok(Self {
@@ -55,6 +60,7 @@ impl QuantWeights {
             biases: self.biases.view(start_row * groups, &[rows, groups])?,
             group_size: self.group_size,
             bits: self.bits,
+            lora: None,
         })
     }
 
@@ -76,6 +82,7 @@ impl QuantWeights {
 
 pub type LinearWeights = QuantWeights;
 
+#[derive(Clone)]
 pub struct MlpWeights {
     /// `[2*inter, h]` — gate rows then up rows; `gate_proj`/`up_proj` are
     /// row-range views of it, so prefill's separate GEMMs and decode's single
@@ -91,6 +98,7 @@ pub struct MlpWeights {
 /// `[E * rows, cols]` so expert `e` is the row range `e*rows .. (e+1)*rows`
 /// (`view_rows` for prefill's per-expert GEMMs, base-offset arithmetic for
 /// the decode gather kernels).
+#[derive(Clone)]
 pub struct MoeWeights {
     /// Router `[num_experts, h]` (8-bit in mlx-quantized checkpoints).
     pub gate: LinearWeights,
@@ -310,7 +318,14 @@ impl Loader<'_> {
             scales.dtype() == DType::BF16 && biases.dtype() == DType::BF16,
             "quantized scales/biases must be BF16"
         );
-        Ok(QuantWeights { codes, scales, biases, group_size: q.group_size, bits })
+        Ok(QuantWeights {
+            lora: None,
+            codes,
+            scales,
+            biases,
+            group_size: q.group_size,
+            bits,
+        })
     }
 
     /// Loads the conv1d weight, accepting the HF `[C, 1, KD]` or mlx

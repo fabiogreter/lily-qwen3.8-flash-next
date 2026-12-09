@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 //! Qwen3.8-Flash-Next (`qwen4_exp`): configuration, checkpoint loading, and
 //! the model graph. Shares the Metal kernels with the Qwen3.5 path where the
 //! architectures agree (Gated DeltaNet, sparse MoE, dense attention) and adds
@@ -11,6 +12,7 @@ pub mod expert_prefetch;
 pub mod expert_replay;
 pub mod expert_store;
 pub mod image;
+pub mod looped;
 pub mod model;
 pub mod ngram;
 pub mod positions;

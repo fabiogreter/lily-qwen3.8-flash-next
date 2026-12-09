@@ -76,6 +76,135 @@ pub fn rmsnorm(x: &[f32], w: &[f32], h: usize, eps: f32) -> Vec<f32> {
     out
 }
 
+/// Grouped direct-gain RMSNorm used by the loop adapter (not 1 + weight).
+pub fn looped_grouped_rmsnorm(
+    x: &[f32],
+    gain: &[f32],
+    h: usize,
+    groups: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.; x.len()];
+    for seg in 0..x.len() / h {
+        let base = seg * h;
+        let inv = (x[base..base + h].iter().map(|v| v * v).sum::<f32>() / h as f32
+            + 1e-6)
+            .sqrt()
+            .recip();
+        for i in 0..h {
+            out[base + i] = x[base + i] * inv * gain[(seg % groups) * h + i];
+        }
+    }
+    out
+}
+
+pub struct LoopedLoraReference<'a> {
+    pub a: &'a [f32],
+    pub b: &'a [f32],
+    pub gate: &'a [f32],
+    pub in_features: usize,
+    pub fp32_eval: bool,
+    pub scale: f32,
+}
+
+/// Raw f32 reference with the recipe's explicit BF16 rounding boundaries.
+/// `a`, `b` and `gate` already contain the loader's stored precision.
+pub fn looped_lora_update(
+    x: &[f32],
+    y: &[f32],
+    weights: LoopedLoraReference<'_>,
+    bf16_output: bool,
+) -> Vec<f32> {
+    let k = weights.in_features;
+    let r = weights.gate.len();
+    let m = x.len() / k;
+    let n = weights.b.len() / r;
+    let round = |v| bf16::from_f32(v).to_f32();
+    let mut hidden = gemm_nt(x, weights.a, m, k, r);
+    for (i, v) in hidden.iter_mut().enumerate() {
+        if !weights.fp32_eval {
+            *v = round(*v);
+        }
+        *v *= weights.gate[i % r];
+        if !weights.fp32_eval {
+            *v = round(*v);
+        }
+    }
+    let delta = gemm_nt(&hidden, weights.b, m, r, n);
+    y.iter()
+        .zip(delta)
+        .map(|(base, d)| {
+            let v = base + round(d * weights.scale);
+            if bf16_output { round(v) } else { v }
+        })
+        .collect()
+}
+
+/// Anchor-grounded entry for the mul_ref_rms / delta_rms_match=false recipe.
+pub fn looped_workspace_entry(
+    anchor: &[f32],
+    normalized_state: &[f32],
+    delta: &[f32],
+    state_gate: &[f32],
+    mix_gate: &[f32],
+    h: usize,
+) -> Vec<f32> {
+    let groups = state_gate.len() / h;
+    let mut out = anchor.to_vec();
+    for seg in 0..anchor.len() / h {
+        let base = seg * h;
+        let rms = (anchor[base..base + h].iter().map(|v| v * v).sum::<f32>()
+            / h as f32
+            + 1e-6)
+            .sqrt();
+        for i in 0..h {
+            let j = (seg % groups) * h + i;
+            out[base + i] = bf16::from_f32(
+                anchor[base + i]
+                    + state_gate[j].tanh()
+                        * (normalized_state[base + i] * rms - anchor[base + i])
+                    + mix_gate[j] * delta[base + i],
+            )
+            .to_f32();
+        }
+    }
+    out
+}
+
+pub fn looped_cross_pass_mix(
+    x: &[f32],
+    delta: &[f32],
+    gamma: &[f32],
+    dkappa: &[f32],
+) -> Vec<f32> {
+    let wide = gamma.len();
+    x.iter()
+        .zip(delta)
+        .enumerate()
+        .map(|(i, (x, d))| {
+            bf16::from_f32(x + dkappa[i % wide] * x + gamma[i % wide] * d).to_f32()
+        })
+        .collect()
+}
+
+pub fn looped_directional_projection(
+    x: &[f32],
+    direction: &[f32],
+    strength: f32,
+) -> Vec<f32> {
+    let h = direction.len();
+    let mut out = x.to_vec();
+    for row in 0..x.len() / h {
+        let slice = &x[row * h..(row + 1) * h];
+        let coefficient: f32 = slice.iter().zip(direction).map(|(a, b)| a * b).sum();
+        for i in 0..h {
+            out[row * h + i] =
+                bf16::from_f32(slice[i] - strength * coefficient * direction[i])
+                    .to_f32();
+        }
+    }
+    out
+}
+
 /// Decay/update gates for one GDN step: `decay = exp(-exp(A_log) *
 /// softplus(a + dt_bias))`, `beta = sigmoid(b)` (softplus switches to identity
 /// above 20 for stability, for numerical stability).

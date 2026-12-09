@@ -1,3 +1,4 @@
+// Modified by postor, 2026: optional recurrent-depth adapters and writer projection.
 //! The Qwen3.8-Flash-Next model graph: single-token decode steps plus a
 //! batched prefill path that processes `PREFILL_CHUNK` prompt tokens per
 //! command buffer.
@@ -339,6 +340,8 @@ pub struct Qwen4ExpModel {
     /// Which checkpoint this is ([`super::config::checkpoint_identity`]),
     /// part of the disk tier's key.
     checkpoint_id: String,
+    looped: Option<super::looped::LoopedRuntime>,
+    abliteration: Option<super::looped::Abliteration>,
 }
 
 pub(super) enum LayerState {
@@ -1573,6 +1576,47 @@ pub(super) struct Capture {
 }
 
 impl Qwen4ExpModel {
+    fn scheduled_layers(&self) -> impl Iterator<Item = (usize, &LayerWeights)> {
+        let count = self
+            .looped
+            .as_ref()
+            .map_or(self.weights.layers.len(), |l| l.schedule.len());
+        (0..count).map(move |logical| {
+            let physical =
+                self.looped.as_ref().map_or(logical, |l| l.schedule[logical]);
+            let layer = self
+                .looped
+                .as_ref()
+                .and_then(|l| l.adapted.get(&logical))
+                .unwrap_or(&self.weights.layers[physical]);
+            (physical, layer)
+        })
+    }
+
+    fn before_loop_layer(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        logical: usize,
+        hyper: &Tensor,
+    ) -> Result<()> {
+        match &self.looped {
+            Some(l) => l.before_layer(ctx, pass, logical, hyper),
+            None => Ok(()),
+        }
+    }
+
+    fn ablate_writer(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        x: &Tensor,
+    ) -> Result<()> {
+        match &self.abliteration {
+            Some(a) => a.encode(ctx, pass, x),
+            None => Ok(()),
+        }
+    }
     pub fn load(ctx: &MetalContext, dir: impl AsRef<Path>) -> Result<Self> {
         Self::load_with(
             ctx,
@@ -1607,6 +1651,15 @@ impl Qwen4ExpModel {
         session_context: Option<weights::SessionContext>,
     ) -> Result<Self> {
         let config = Qwen4ExpConfig::from_model_dir(&dir)?;
+        if std::env::var_os("LILY_LOOP_ADAPTER").is_some()
+            && std::env::var("LILY_LOOP_PASSES").as_deref() != Ok("1")
+        {
+            ensure!(!with_mtp, "looped Lily requires --mtp-drafts 0");
+        }
+        ensure!(
+            std::env::var_os("LILY_ABLITERATION_CONFIG").is_none() || !with_mtp,
+            "abliterated Lily currently requires --mtp-drafts 0"
+        );
         let checkpoint_id = super::config::checkpoint_identity(dir.as_ref())?;
         ensure!(
             config.linear_key_head_dim == GDN_HEAD_DIM
@@ -1619,7 +1672,7 @@ impl Qwen4ExpModel {
             "indexer head dim {} unsupported (kernels are compiled for {INDEXER_D})",
             config.indexer.head_dim
         );
-        let weights = weights::load(
+        let mut weights = weights::load(
             ctx,
             &dir,
             &config,
@@ -1654,6 +1707,20 @@ impl Qwen4ExpModel {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|c| c.is_power_of_two() && (256..=PREFILL_CHUNK * 2).contains(c))
             .unwrap_or(PREFILL_CHUNK);
+        let recording = ctx.record_buffers()?;
+        let abliteration =
+            super::looped::Abliteration::from_env(ctx, config.hidden_size)?;
+        let looped = super::looped::LoopedRuntime::from_env(ctx, &config, &weights)?;
+        // Include all model-owned adapter/workspace allocations in the
+        // resident budget. They are shared by the single-session graph.
+        weights.buffers.extend(recording.finish());
+        if let Some(a) = &abliteration {
+            eprintln!(
+                "abliteration: enabled, lambda={}, direction={}",
+                a.strength,
+                &a.identity[..12]
+            );
+        }
         Ok(Self {
             config,
             weights,
@@ -1665,6 +1732,8 @@ impl Qwen4ExpModel {
             ngram_ahead: true,
             kv_format: kv_format_from_env()?.unwrap_or_default(),
             checkpoint_id,
+            looped,
+            abliteration,
         })
     }
 
@@ -1786,10 +1855,8 @@ impl Qwen4ExpModel {
         let heads = cfg.linear_num_value_heads;
         let ratio = cfg.indexer.compress_ratio;
         let layers = self
-            .weights
-            .layers
-            .iter()
-            .map(|layer| match &layer.mixer {
+            .scheduled_layers()
+            .map(|(_, layer)| match &layer.mixer {
                 Mixer::Gdn(_) => Ok(LayerState::Gdn {
                     state: Tensor::zeros(
                         ctx,
@@ -2853,6 +2920,7 @@ impl Qwen4ExpModel {
             &ps.ids,
             &ps.x,
         )?;
+        self.ablate_writer(ctx, &pass, &ps.x)?;
         if let Some(v) = vision {
             // The images' merged rows replace the placeholders' embeddings
             // before the streams are initialised from them (the reference's
@@ -2868,9 +2936,10 @@ impl Qwen4ExpModel {
         pass.level_barrier(&[&ps.hyper])?;
 
         let mut gdn_index = 0usize;
-        for (layer_index, (layer, lstate)) in
-            self.weights.layers.iter().zip(state.layers.iter()).enumerate()
+        for (logical, ((layer_index, layer), lstate)) in
+            self.scheduled_layers().zip(state.layers.iter()).enumerate()
         {
+            self.before_loop_layer(ctx, &pass, logical, &ps.hyper)?;
             let ple = match (&layer.ple, &ps.ple, &state.ple) {
                 (Some(w), Some(p), Some(pst)) => Some((w.as_ref(), p, pst)),
                 _ => None,
@@ -3109,6 +3178,7 @@ impl Qwen4ExpModel {
             _ => anyhow::bail!("layer/state kind mismatch"),
         }
         pass.level_barrier(&[&ps.branch_out])?;
+        self.ablate_writer(ctx, pass, &ps.branch_out)?;
         hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
         pass.level_barrier(&[hyper])?;
 
@@ -3130,6 +3200,7 @@ impl Qwen4ExpModel {
             &ps.moe,
         )?;
         pass.level_barrier(&[&ps.branch_out])?;
+        self.ablate_writer(ctx, pass, &ps.branch_out)?;
         self.encode_read_check(ctx, pass, s, layer_index, hyper, pos, ps.m, false)?;
         hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
         pass.level_barrier(&[hyper])
@@ -3261,6 +3332,7 @@ impl Qwen4ExpModel {
         pass.level_barrier(&[&p.emb, &p.query_n])?;
         project_mat(ctx, pass, &p.emb, &w.key_proj, &p.key, &s.dequant)?;
         project_mat(ctx, pass, &p.emb, &w.value_proj, &p.value, &s.dequant)?;
+        self.ablate_writer(ctx, pass, &p.value)?;
         pass.level_barrier(&[&p.key, &p.value])?;
         rmsnorm_grouped_bf16(
             ctx,
@@ -4049,13 +4121,15 @@ impl Qwen4ExpModel {
 
         let ids = s.next_token.view(slot_in, &[1])?;
         quant::gather_rows_quant(ctx, pass, &self.weights.embed_tokens, &ids, &s.x)?;
+        self.ablate_writer(ctx, pass, &s.x)?;
         pass.level_barrier(&[&s.x])?;
         hc_broadcast_bf16(ctx, pass, &s.x, &s.hyper, h, g)?;
         pass.level_barrier(&[&s.hyper])?;
 
-        for (layer_index, (layer, lstate)) in
-            self.weights.layers.iter().zip(state.layers.iter()).enumerate()
+        for (logical, ((layer_index, layer), lstate)) in
+            self.scheduled_layers().zip(state.layers.iter()).enumerate()
         {
+            self.before_loop_layer(ctx, pass, logical, &s.hyper)?;
             if let (Some(ple_w), Some(ple_s), Some(pst)) =
                 (&layer.ple, &s.ple, &state.ple)
             {
@@ -4102,6 +4176,7 @@ impl Qwen4ExpModel {
                 _ => anyhow::bail!("layer/state kind mismatch"),
             }
             pass.level_barrier(&[&s.branch_out])?;
+            self.ablate_writer(ctx, pass, &s.branch_out)?;
             if !crate::ablate::on(crate::ablate::Group::Inject) {
                 hc_inject_bf16(ctx, pass, &s.hyper, &s.branch_out, &s.hc.inj, h, g)?;
                 pass.level_barrier(&[&s.hyper])?;
@@ -4124,6 +4199,7 @@ impl Qwen4ExpModel {
                 &s.moe,
             )?;
             pass.level_barrier(&[&s.branch_out])?;
+            self.ablate_writer(ctx, pass, &s.branch_out)?;
             self.encode_read_check(
                 ctx,
                 pass,
@@ -4261,6 +4337,7 @@ impl Qwen4ExpModel {
         pass.level_barrier(&[&p.emb, &p.query_n])?;
         quant::gemv_quant(ctx, pass, &w.key_proj, &p.emb, &p.key)?;
         quant::gemv_quant(ctx, pass, &w.value_proj, &p.emb, &p.value)?;
+        self.ablate_writer(ctx, pass, &p.value)?;
         pass.level_barrier(&[&p.key, &p.value])?;
         rmsnorm_grouped_bf16(
             ctx,
@@ -4506,10 +4583,27 @@ pub(crate) fn session_bytes(
     capacity: usize,
     checkpoints: usize,
 ) -> Result<u64> {
+    session_bytes_for_layers(
+        cfg,
+        mtp,
+        kv_format,
+        capacity,
+        checkpoints,
+        &cfg.layer_types,
+    )
+}
+
+fn session_bytes_for_layers(
+    cfg: &Qwen4ExpConfig,
+    mtp: bool,
+    kv_format: KvFormat,
+    capacity: usize,
+    checkpoints: usize,
+    layer_types: &[super::config::LayerType],
+) -> Result<u64> {
     use super::config::LayerType;
     let capacity = round_capacity(capacity)?;
-    let count =
-        |kind: LayerType| cfg.layer_types.iter().filter(|t| **t == kind).count();
+    let count = |kind: LayerType| layer_types.iter().filter(|t| **t == kind).count();
     // `DecodeState::cache_bytes`: every attention layer, the draft head's too.
     let attn_layers = count(LayerType::FullAttention) + usize::from(mtp);
     let per_token =
@@ -4935,12 +5029,17 @@ impl LanguageModel for Qwen4ExpModel {
     }
 
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
-        session_bytes(
+        let layers: Vec<_> = self
+            .scheduled_layers()
+            .map(|(physical, _)| self.config.layer_types[physical])
+            .collect();
+        session_bytes_for_layers(
             &self.config,
             self.weights.mtp.is_some(),
             self.kv_format,
             capacity,
             checkpoints,
+            &layers,
         )
         .ok()
     }
@@ -4981,10 +5080,19 @@ impl LanguageModel for Qwen4ExpModel {
             KvFormat::Bf16 => String::new(),
             other => format!(";kv_format={}", other.name()),
         };
+        let addon = if self.looped.is_none() && self.abliteration.is_none() {
+            String::new()
+        } else {
+            format!(
+                ";loop={};abliteration={}",
+                self.looped.as_ref().map_or("off", |l| l.identity.as_str()),
+                self.abliteration.as_ref().map_or("off", |a| a.identity.as_str())
+            )
+        };
         Some(format!(
-            "{};layers={};kv={}x{};indexer={}/{};mtp={}{kv_format};checkpoint={}",
+            "{};layers={};kv={}x{};indexer={}/{};mtp={}{kv_format};checkpoint={}{addon}",
             super::config::FORMAT,
-            cfg.num_hidden_layers,
+            self.scheduled_layers().count(),
             cfg.num_key_value_heads,
             cfg.head_dim,
             INDEXER_D,
@@ -5007,10 +5115,8 @@ impl LanguageModel for Qwen4ExpModel {
         let c = cfg.gdn_conv_channels();
         let kd = cfg.linear_conv_kernel_dim;
         let mut gdn = Vec::new();
-        for _ in cfg
-            .layer_types
-            .iter()
-            .filter(|t| matches!(t, super::config::LayerType::LinearAttention))
+        for _ in
+            self.scheduled_layers().filter(|(_, l)| matches!(l.mixer, Mixer::Gdn(_)))
         {
             let state = Tensor::zeros(
                 ctx,
@@ -5053,10 +5159,9 @@ impl LanguageModel for Qwen4ExpModel {
 
     fn bytes_per_token(&self) -> usize {
         let cfg = &self.config;
-        let attn_layers = cfg
-            .layer_types
-            .iter()
-            .filter(|t| matches!(t, super::config::LayerType::FullAttention))
+        let attn_layers = self
+            .scheduled_layers()
+            .filter(|(_, l)| matches!(l.mixer, Mixer::Attn(_)))
             .count()
             + usize::from(self.weights.mtp.is_some());
         attn_layers
@@ -5205,7 +5310,11 @@ impl LanguageModel for Qwen4ExpModel {
     }
 
     fn max_batch_rows(&self) -> usize {
-        self.batch_rows()
+        if self.looped.is_some() || self.abliteration.is_some() {
+            1
+        } else {
+            self.batch_rows()
+        }
     }
 
     fn commit_rows<'a>(
@@ -5326,6 +5435,10 @@ impl LanguageModel for Qwen4ExpModel {
 // helpers and scratch.
 #[path = "batch.rs"]
 mod batch;
+
+#[cfg(test)]
+#[path = "../../tests/unit/qwen4exp/looped.rs"]
+mod looped_tests;
 
 #[cfg(test)]
 #[path = "../../tests/unit/qwen4exp/qsa_routes.rs"]

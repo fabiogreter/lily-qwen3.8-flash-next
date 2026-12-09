@@ -4,6 +4,22 @@ Copyright 2026 Perplexity AI, Inc.
 lily-qwen3.8-flash-next, a modified version of lily
 Copyright 2026 Fabio Greter
 
+lily-looped-qwen3.8-flash-next, a modified version of lily-qwen3.8-flash-next
+Copyright 2026 postor
+
+2026-12-08: optional shared-weight recurrent depth, conditioned LoRA,
+writer-direction abliteration, independent logical-layer caches and an
+explicit T=1 base path. Adapter recipe reference:
+https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next
+Abliteration reference:
+https://huggingface.co/AikoKiss/Looped-Qwen3.8-Flash-Next-FP4-Abliterated-r2
+
+Loop recipe and adapter: Jason Titus / sliderforthewin, MIT, with upstream
+credit to alesha-pro for the trained recurrence scaffold. Projection reference:
+lesj0610/fp4local-abliterated, Apache-2.0; direction configuration supplied by
+lesj0610/Qwen3.8-Flash-Next-FP4-Local-Abliterated and credited upstream to
+windowsxp811203. Downloaded model assets retain their own licenses.
+
 This product includes software developed as part of the lily project,
 licensed under the Apache License, Version 2.0 (see LICENSE).
 
